@@ -108,6 +108,13 @@ class SessionCard(ttk.Frame):
             btn.pack(side="left", padx=(0, 6))
             self._mode_btns[mode] = btn
 
+        # 佩戴状态（调试用：显示 0x820D 原始 hex + 解析结果）
+        wear_row = ttk.Frame(self, style="Card.TFrame")
+        wear_row.pack(fill="x", padx=10, pady=(0, 6))
+        ttk.Label(wear_row, text="佩戴状态", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        self._wear_label = tk.Label(wear_row, text="— （等待推送）", bg=PANEL, fg=MUTED, font=("Consolas", 9))
+        self._wear_label.pack(side="left")
+
     def refresh(self):
         st = self.session.stage
         for s in STAGE_ORDER:
@@ -141,6 +148,19 @@ class SessionCard(ttk.Frame):
                 btn.configure(style="ActiveMode.TButton" if mode == active else "TButton")
             except tk.TclError:
                 pass
+
+        # 佩戴状态显示
+        w = self.session.wear
+        raw = self.session._last_wear_raw
+        if w is not None:
+            self._wear_label.configure(
+                text=f"raw=0x{raw}  ·  {w.describe()}",
+                foreground=ACCENT,
+            )
+        elif raw:
+            self._wear_label.configure(text=f"raw=0x{raw}  （解析失败）", foreground=RED)
+        else:
+            self._wear_label.configure(text="— （等待推送）", foreground=MUTED)
 
 
 class HyperEarsApp:
@@ -240,6 +260,35 @@ class HyperEarsApp:
         session.stage = Stage.CHANNEL
         self._run_initial(session, transport)
         self.root.after(0, self._register, session, transport, "真实连接")
+        # 启动后台监听线程：持续读取耳机主动推送（佩戴状态 0x820D 等）
+        self._start_listener(session, transport)
+
+    def _start_listener(self, session: EarbudSession, transport):
+        """后台线程持续 recv，把推送帧喂给 session.offer()。"""
+        import time as _time
+
+        def _loop():
+            while transport.connected:
+                try:
+                    data = transport.recv(timeout=1.5)
+                    if data:
+                        events = session.offer(data)
+                        # 有事件到达时刷新 UI
+                        if any(e.kind == "wear" for e in events):
+                            self.root.after(0, lambda s=session: self._refresh_card(s))
+                except Exception:
+                    break
+            self.root.after(0, lambda: self.set_status(f"监听线程退出：{session.display_name}"))
+
+        t = threading.Thread(target=_loop, daemon=True)
+        t.start()
+
+    def _refresh_card(self, session: EarbudSession):
+        """根据 session 找到对应卡片并刷新（供后台监听线程回调）。"""
+        for widget in self.cards.winfo_children():
+            if isinstance(widget, SessionCard) and widget.session is session:
+                widget.refresh()
+                return
 
     def on_connect_listed(self, event=None):
         sel = self.listbox.curselection()

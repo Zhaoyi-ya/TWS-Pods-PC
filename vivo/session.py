@@ -16,25 +16,33 @@ from typing import List, Optional, Tuple
 
 from vivo_protocol import (
     ACK_NOISE_MODE,
+    BatteryCache,
     BatteryState,
     Decoder,
     HandshakeState,
+    MultiConnectState,
     NoiseMode,
     NoiseState,
     QUERY_BATTERY,
+    QUERY_MULTI_CONNECT,
     QUERY_NOISE_MODE,
     REPORT_BATTERY,
     REPORT_NOISE_MODE,
+    REPORT_WEAR_STATE,
     SET_NOISE_MODE,
     HANDSHAKE,
     HANDSHAKE_RESPONSE,
     Profile,
+    WearSnapshot,
     frame,
     handshake,
     parse_battery_state,
     parse_handshake_state,
+    parse_multi_connect_state,
     parse_noise_state,
+    parse_wear_state,
     query_battery,
+    query_multi_connect,
     query_noise_mode,
     set_noise_mode,
 )
@@ -77,13 +85,24 @@ class EarbudSession:
         self.stage = Stage.IDENTIFIED
         self.decoder = Decoder()
         self.battery: Optional[BatteryState] = None
+        self.battery_cache = BatteryCache()  # 电量缓存：跨上报保留、断连置灰
         self.noise: Optional[NoiseState] = None
+        self.wear: Optional[WearSnapshot] = None
+        self.multi_connect: Optional[MultiConnectState] = None
         self.handshake_ok: Optional[bool] = None
+        self._last_wear_raw: str = ""  # 调试用：最近一次 0x820D 原始 hex
 
     # ---- 控制编码（对应 Kotlin VivoEarbudProtocol）----
 
     def initial_read_commands(self) -> List[bytes]:
-        return [handshake(), query_noise_mode(self.profile), query_battery()]
+        # 多连接查询在 TWS 3e 上会超时（该机双连强制开启、无开关），但无害；
+        # TWS 5 等支持机型能正常回包。保持统一查询，由 session 容忍超时。
+        return [
+            handshake(),
+            query_noise_mode(self.profile),
+            query_battery(),
+            query_multi_connect(),
+        ]
 
     def encode_refresh(self) -> List[bytes]:
         return self.initial_read_commands()
@@ -108,6 +127,7 @@ class EarbudSession:
             bs = parse_battery_state(fr)
             if bs is not None:
                 self.battery = bs
+                self.battery_cache.update(bs)  # 吸收到缓存（无效值保留旧读数并置灰）
                 self.stage = max(self.stage, Stage.PUBLISHED)
                 events.append(EarbudEvent("battery", bs))
                 continue
@@ -117,11 +137,29 @@ class EarbudSession:
                 self.stage = max(self.stage, Stage.PUBLISHED)
                 events.append(EarbudEvent("noise", ns))
                 continue
+            mcs = parse_multi_connect_state(fr)
+            if mcs is not None:
+                self.multi_connect = mcs
+                events.append(EarbudEvent("multi_connect", mcs))
+                continue
+            ws = parse_wear_state(fr)
+            if ws is not None:
+                self.wear = ws
+                self._last_wear_raw = fr.payload.hex() if fr.payload else ""
+                events.append(EarbudEvent("wear", ws))
+                continue
             events.append(EarbudEvent("unknown", fr))
         return events
 
+    def mark_disconnected(self) -> None:
+        """断连：电量缓存整体置灰（UI 显示灰而不是旧值）。"""
+        self.battery_cache.mark_all_stale()
+        self.stage = Stage.DISCONNECTED
+
     def reset(self) -> None:
         self.decoder.reset()
+        self.battery_cache.reset()  # 换设备：清空电量读数
+        self.multi_connect = None
 
     def mask_address(self) -> str:
         """正式日志对地址脱敏：只保留厂商标识段。"""
