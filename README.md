@@ -70,9 +70,11 @@ python test_vivo.py  # 跑测试（其余对应 test_huawei.py / test_moondrop.p
   版本用错不报错，耳机直接不回包，很容易误判成"不支持"。
 - **必须先发注册通知链**（5 条空载荷帧），耳机才会主动推送电量 / 佩戴等状态。
 - 电量（左 / 右 / 充电盒）：`LL RR MM CC` 字节，`CC` 的 bit0/1/2 = 左 / 右 / 充电盒充电位。
-- **噪声控制是 `0x0131` 族**，语义不是"当前降噪模式"，而是长按时循环切换的模式集合（per-ear，
-  至少选 2 项）。`vivo_protocol.py` 里的 `0x0130` 族来自 HyperEars 移植，在 TWS 3e 上无响应，
-  保留仅作历史参考。
+- **降噪：当前模式切换用 `0x0130` 族**（`set_noise_mode`，官方 App APK 逆向 + TWS 3e 真机复核的
+  权威命令；payload `[mode, reduceModel]`，模式字节全型号统一 `0=降噪 / 1=关闭 / 2=通透`）。
+  `0x0131` 实为长按/三击命令（`set_long_press`/`set_triple_press`，APK logical 305）——官方 App 把
+  「长按=切换噪声控制」的循环集合编码在 payload 里，曾误读为独立的噪声命令族，**不要拿它切模式**；
+  `0x010C` 只改配置项也不切模式（详见 `vivo/PROTOCOL.md` §4.2）。
 - **佩戴有两套帧别混**：`0x8203` 是"佩戴检测"功能总开关（仅连接/改设置时推一次），
   `0x820D` 才是随取放推送的实时状态；后者 flags 为每耳 2 位（右 `0x01` 在盒 / `0x02` 佩戴，
   左 `0x04` 在盒 / `0x08` 佩戴）。
@@ -121,7 +123,8 @@ python test_vivo.py  # 跑测试（其余对应 test_huawei.py / test_moondrop.p
 本项目参考了以下逆向工程与开源项目：
 
 - **HyperEars** —— vivo / iQOO TWS 的 GAIA 帧结构、私有 SPP UUID、电量编码与三套 wire Profile
-  （其 `0x0130` 噪声族在本机 TWS 3e 上未复现，实测层的命令码为本项目自行抓包所得）
+  （其 `0x0130` 噪声族已由官方 App APK 逆向 + TWS 3e 真机复核确认为**权威当前模式切换命令**；
+  实测层 `0x0131` 帧经 APK 实锤为长按/三击命令，语义已更正，详见 `vivo/PROTOCOL.md`）
 - **HuaweiPods** —— HUAWEI FreeBuds 控制协议（0x5A 私有帧 + CRC16/XMODEM、降噪/手势命令组）
 - **Pods-Protocol-Reverse-Engineering**（Star-ZER0）—— Moondrop 手工逆向记录（GAIA 帧、降噪双字节映射、电量编码）
 

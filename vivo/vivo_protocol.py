@@ -5,15 +5,29 @@ vivo TWS GAIA 帧编解码（仅 vivo）
 
 1. **移植层（0x30 族）** —— HyperEars Kotlin 移植，源 ``VivoTwsProtocol.kt``。
    噪声走 ``0x0130/0x0230``，配合三套 wire ``Profile``。依据是 Air3 Pro 抓包与
-   ``Pods-Protocol-Reverse-Engineering/handmade/vivo-Protocol.txt``，二者互相印证，故保留。
+   ``Pods-Protocol-Reverse-Engineering/handmade/vivo-Protocol.txt``，二者互相印证。
 
 2. **实测层（0x31 族及其余命令）** —— 2026-08-09 在 **vivo TWS 3e** 上用官方 App
    做 HCI(btsnoop) 抓包，逐条以控制变量法验证（发已知帧 → 看耳机状态变化 → 对照官方 App UI）。
-   噪声实为 ``0x0131/0x0231``，且 payload 语义与移植层完全不同（见下）。
 
-**两层为何并存**：移植层的 0x30 族在本机 TWS 3e 上未复现，实测层的 0x31 族才有效；
-但 0x30 族有独立文档互证，可能是其它代际/型号的真实协议，无证据判其为伪，故不删除。
-新代码一律走实测层，移植层仅作历史参考与回归基线。
+**命令语义仲裁（2026-08，官方 App APK 逆向，见 ``OPPO-Pods-For-Windows/VIVO_COMMANDS.md``，
+另一台 TWS 3e fw 2.5.9 真机复核）**：
+
+- **当前降噪模式切换 = ``0x0130``（set_noise_mode）**：payload ``[mode, reduceModel]``
+  （TWS4=``[mode,0x03,0x01]``、TWS3e=``[mode,0x03]``、Air3 Pro=``[mode,0x04,0x00]``），
+  模式字节全型号统一 ``0=降噪 / 1=关闭 / 2=通透``。这是官方 App 真正切出声模式的命令
+  （真机反证：``0x010C`` 切模式只回 ACK 不出声；``0x8230`` 主动推送 000201=通透 / 000104=降噪）。
+- **``0x0131`` 不是降噪命令**：APK 实锤为 ``set_long_press`` / ``set_triple_press``
+  （长按/三击功能，logical 305），payload = ``[5/6, leftCode, rightCode]``。实测层抓到的
+  ``[05][左][右]`` 帧正是它——官方 App 把「长按功能=切换噪声控制」的 per-ear 循环集合编码在
+  leftCode/rightCode（0x0B/0x0A/0x08/0x09/0xFF），曾误读为「噪声循环集合」命令。
+  **它不能用于当前模式切换。**
+- **``0x0150`` 是 ``set_touch_operation_button``（触摸操作按钮映射）**，不是「长按功能」；
+  长按功能设置走 ``0x0131``。官方 App 的「长按功能」UI 底层即 0x0150（实测 payload ``[03][功能码]``）。
+
+**为什么两层并存**：0x30 族是权威当前模式切换（APK 逆向 + TWS 3e / TWS 5 真机验证）；
+实测层的 0x31 族帧是长按/三击命令（0x0131），不是独立的降噪命令族。新代码一律走 0x30 族
+（session / app / probe 均如此），实测层保留仅作「已抓包帧」的历史记录与回归基线。
 
 帧格式（Compact GAIA，两层通用）::
 
@@ -43,7 +57,11 @@ MAX_FRAME_BYTES = 65_544
 
 
 class NoiseMode(IntEnum):
-    """统一降噪状态域（与 Kotlin NoiseMode 对齐）。"""
+    """统一降噪状态域（与 Kotlin NoiseMode 对齐）。
+
+    APK 权威字节语义（全 vivo 型号统一，VIVO_COMMANDS.md 第五节）：
+    0=降噪(NC) / 1=关闭(Off) / 2=通透(Trans)。早期曾把 NC/Off 搞反，已按 APK 对调。
+    """
 
     ANC = 0
     OFF = 1
@@ -54,8 +72,9 @@ class NoiseMode(IntEnum):
 VIVO_VENDOR = 0x001B
 GAIA_VENDOR = 0x000A
 
-# 【移植层】噪声 0x30 族：HyperEars / handmade 文档互证，但 TWS 3e 实测无响应。
-# 新代码请用下方实测层的 SET_NOISE_CYCLE / QUERY_NOISE_CYCLE（0x31 族）。
+# 【权威】噪声 0x30 族：当前降噪模式切换（APK 逆向 set_noise_mode + TWS 3e / TWS 5 真机验证）。
+# payload = [mode, reduceModel]（TWS4=[mode,0x03,0x01]、TWS3e=[mode,0x03]、Air3 Pro=[mode,0x04,0x00]）。
+# 注意 0x0131 实为长按/三击命令（set_long_press/set_triple_press），勿用于当前模式切换（见实测层）。
 SET_NOISE_MODE = 0x0130
 QUERY_NOISE_MODE = 0x0230
 ACK_NOISE_MODE = 0x8130
@@ -432,6 +451,8 @@ def query_battery() -> bytes:
 
 
 def parse_noise_state(frame: Frame) -> Optional[NoiseState]:
+    """0x8130 / 0x8230 → [00][mode][reduceModel...]，对应 APK receiveNoiseModelState
+    （bArr[1]=mode, bArr[2]=reduceModel；TWS 3e 推送 000201=通透 / 000104=降噪）。"""
     if frame.vendor != VIVO_VENDOR:
         return None
     if frame.command not in (ACK_NOISE_MODE, REPORT_NOISE_MODE):
@@ -529,18 +550,22 @@ REGISTER_CHAIN = (
     REGISTER_NOTIFICATIONS_END,
 )
 
-# ---- 噪声控制 [实测] ----
-# 语义与移植层根本不同：这不是「当前降噪模式」，而是**长按「切换噪声控制」时循环切换的模式集合**，
-# per-ear 各一份，官方 App 强制至少选 2 项（min-2-of-3）。
-#   SET   0x0131 payload = [05][左耳字节][右耳字节]
+# ---- 长按/三击功能 [实测帧 + APK 实锤，语义已更正] ----
+# 注意：0x0131 不是「噪声循环集合」命令，而是 set_long_press / set_triple_press
+# （长按/三击功能，APK logical 305），payload = [5/6, leftCode, rightCode]。
+# TWS 3e 抓包帧 [05][L][R] 即官方 App 设「长按功能=切换噪声控制」时下发的 per-ear 循环集合，
+# 曾误读为独立降噪命令族。**当前模式切换请用 0x0130 族（set_noise_mode），不要用这里。**
+#   SET   0x0131 payload = [05][左耳循环集合][右耳循环集合]   （type 5=长按 / 6=三击）
 #   QUERY 0x0231 payload = [05]
-#   ACK/REPORT 0x8131 / 0x8231 payload = [00][05][左耳字节][右耳字节]
-SET_NOISE_CYCLE = 0x0131
-QUERY_NOISE_CYCLE = 0x0231
-ACK_NOISE_CYCLE = 0x8131
-REPORT_NOISE_CYCLE = 0x8231
-NOISE_CYCLE_SUBCMD = 0x05
+#   ACK/REPORT 0x8131 / 0x8231 payload = [00][05][左耳][右耳]
+SET_LONG_PRESS = 0x0131
+QUERY_LONG_PRESS = 0x0231
+ACK_LONG_PRESS = 0x8131
+REPORT_LONG_PRESS = 0x8231
+LONG_PRESS_SUBCMD = 0x05     # type=5 长按
+TRIPLE_PRESS_SUBCMD = 0x06   # type=6 三击
 
+# 循环集合字节（长按功能=切换噪声控制 时 leftCode/rightCode 的值域），官方 App 强制至少选 2 项：
 NOISE_ALL = 0x0B            # {关闭, 通透, 降噪} 全选（出厂基线）
 NOISE_EXCLUDE_OFF = 0x0A    # {通透, 降噪}
 NOISE_EXCLUDE_TRANS = 0x08  # {关闭, 降噪}
@@ -571,17 +596,20 @@ TAP_RIGHT_CODES = {
     0x13: "下一首", 0x15: "翻译", 0x16: "无",
 }
 
-# ---- 长按手势功能 [实测] ----
+# ---- 触摸操作按钮映射 [实测帧 + APK 实锤] ----
+# 注意：0x0150 是 set_touch_operation_button（触摸操作按钮映射，APK logical 336），
+# 不是「长按功能」——长按功能设置走 0x0131。官方 App 的「长按功能」UI 底层即此命令。
 # SET 0x0150 payload = [03][功能码]；QUERY 0x0250 空；ACK/REPORT 0x8150 / 0x8250 = [00][03][功能码]
-SET_LONG_PRESS_FUNC = 0x0150
-QUERY_LONG_PRESS_FUNC = 0x0250
-ACK_LONG_PRESS_FUNC = 0x8150
-REPORT_LONG_PRESS_FUNC = 0x8250
-LONG_PRESS_SUBCMD = 0x03
-LONG_PRESS_FUNC_CODES = {0x01: "无", 0x02: "切换噪声控制", 0x03: "来电拒接"}
+SET_TOUCH_OPERATION_BUTTON = 0x0150
+QUERY_TOUCH_OPERATION_BUTTON = 0x0250
+ACK_TOUCH_OPERATION_BUTTON = 0x8150
+REPORT_TOUCH_OPERATION_BUTTON = 0x8250
+TOUCH_OPERATION_SUBCMD = 0x03
+TOUCH_OPERATION_FUNC_CODES = {0x01: "无", 0x02: "切换噪声控制", 0x03: "来电拒接"}
 
-# ---- 查找耳机 [实测] ----
-# SET 0x0120 payload = [01] 两耳同时响铃 / [00] 停止；ACK 0x8120 = [00 01] / [00 00]
+# ---- 查找耳机 [实测 + APK 实锤] ----
+# 官方 App 无独立 set_find_device 命令：查找响铃底层即 set_audio_play_state（APK logical 288 = 0x0120），
+# 命令字正确。SET payload = [01] 两耳同时响铃 / [00] 停止；ACK 0x8120 = [00 01] / [00 00]
 SET_FIND_DEVICE = 0x0120
 ACK_FIND_DEVICE = 0x8120
 
@@ -660,6 +688,9 @@ MC_CONNECTED_INACTIVE = 0x01     # 已连接，但非当前活动设备
 MC_CONNECTED_ACTIVE = 0x02       # 已连接，且为当前活动设备
 
 # ---- 未实测 / 已证伪 ----
+# 防回填：0x010C = set_anc_mode（APK logical 268）仅改 ancModeConfig 配置项，**不切当前模式**；
+# 真机反证（TWS 3e fw 2.5.9）：发 0x010C [mode] 收到 0x810C ACK 但耳机不出声切换。
+# 切模式一律用 0x0130 族。0x0220 = get_audio_play_state（APK logical 544），曾误作游戏模式。
 SET_SPATIAL_AUDIO = 0x0139       # [推断] 来自反编译 set_spatial_audio，未抓包确认
 QUERY_SPATIAL_AUDIO = 0x0239
 ACK_SPATIAL_AUDIO = 0x8139
@@ -688,8 +719,8 @@ class WearSnapshot:
 
 
 @dataclass
-class NoiseCycleState:
-    """长按噪声循环集合（per-ear）。"""
+class LongPressCycleState:
+    """长按=切换噪声控制 时的循环集合（per-ear），承载 0x0131 [5][L][R] 的 L/R。"""
 
     left_byte: int
     right_byte: int
@@ -753,15 +784,16 @@ class MultiConnectState:
     devices: List["MultiConnectDevice"]
 
 
-def noise_cycle_text(value: int) -> str:
+def cycle_set_text(value: int) -> str:
+    """循环集合字节 → 文本（0x0B=关闭+通透+降噪 …）。"""
     modes = NOISE_CYCLE_TO_SET.get(value)
     if modes is None:
         return f"0x{value:02X}(未知)"
     return "+".join(sorted(modes)) if modes else "无(禁用)"
 
 
-def noise_cycle_byte(modes) -> int:
-    """模式集合 → 字节。空集合 → 0xFF；未知组合回退全选 0x0B。"""
+def cycle_set_byte(modes) -> int:
+    """模式集合 → 循环集合字节。空集合 → 0xFF；未知组合回退全选 0x0B。"""
     wanted = frozenset(modes or ())
     if not wanted:
         return NOISE_NONE
@@ -787,12 +819,14 @@ def register_notifications() -> List[bytes]:
     return [_v4(command) for command in REGISTER_CHAIN]
 
 
-def query_noise_cycle() -> bytes:
-    return _v3(QUERY_NOISE_CYCLE, bytes([NOISE_CYCLE_SUBCMD]))
+def query_long_press() -> bytes:
+    """0x0231 查询长按配置（payload=[05] 表示 type=5 长按）。"""
+    return _v3(QUERY_LONG_PRESS, bytes([LONG_PRESS_SUBCMD]))
 
 
-def set_noise_cycle(left_byte: int, right_byte: int) -> bytes:
-    return _v3(SET_NOISE_CYCLE, bytes([NOISE_CYCLE_SUBCMD, left_byte & 0xFF, right_byte & 0xFF]))
+def set_long_press(left_byte: int, right_byte: int, press_type: int = LONG_PRESS_SUBCMD) -> bytes:
+    """0x0131 设置长按/三击功能：payload = [type][左][右]（type 5=长按 / 6=三击）。"""
+    return _v3(SET_LONG_PRESS, bytes([press_type & 0xFF, left_byte & 0xFF, right_byte & 0xFF]))
 
 
 def query_double_tap() -> bytes:
@@ -804,12 +838,12 @@ def set_double_tap(action_code: int) -> bytes:
     return _v3(SET_DOUBLE_TAP, bytes([action_code & 0xFF]))
 
 
-def query_long_press_func() -> bytes:
-    return _v3(QUERY_LONG_PRESS_FUNC)
+def query_touch_operation_button() -> bytes:
+    return _v3(QUERY_TOUCH_OPERATION_BUTTON)
 
 
-def set_long_press_func(func_code: int) -> bytes:
-    return _v3(SET_LONG_PRESS_FUNC, bytes([LONG_PRESS_SUBCMD, func_code & 0xFF]))
+def set_touch_operation_button(func_code: int) -> bytes:
+    return _v3(SET_TOUCH_OPERATION_BUTTON, bytes([TOUCH_OPERATION_SUBCMD, func_code & 0xFF]))
 
 
 def find_device(start: bool = True) -> bytes:
@@ -897,7 +931,7 @@ def initial_commands_measured() -> List[bytes]:
         frame(version=HANDSHAKE_VERSION, vendor=GAIA_VENDOR, command=HANDSHAKE),
         *register_notifications(),
         query_battery(),
-        query_noise_cycle(),
+        query_long_press(),
         query_firmware(),
         query_model(),
         query_wear_state(),
@@ -908,19 +942,19 @@ def initial_commands_measured() -> List[bytes]:
 # ---- 实测层解析器 ----
 
 
-def parse_noise_cycle(frame_: Frame) -> Optional[NoiseCycleState]:
-    """0x8231 / 0x8131 → [00][05][左][右]。"""
+def parse_long_press_cycle(frame_: Frame) -> Optional[LongPressCycleState]:
+    """0x8231 / 0x8131 → [00][05][左][右]，承载长按=切换噪声控制的循环集合。"""
     if frame_.vendor != VIVO_VENDOR:
         return None
-    if frame_.command not in (ACK_NOISE_CYCLE, REPORT_NOISE_CYCLE):
+    if frame_.command not in (ACK_LONG_PRESS, REPORT_LONG_PRESS):
         return None
     p = frame_.payload
-    if len(p) < 4 or p[0] != 0 or p[1] != NOISE_CYCLE_SUBCMD:
+    if len(p) < 4 or p[0] != 0 or p[1] != LONG_PRESS_SUBCMD:
         return None
-    return NoiseCycleState(
+    return LongPressCycleState(
         left_byte=p[2],
         right_byte=p[3],
-        acknowledged=frame_.command == ACK_NOISE_CYCLE,
+        acknowledged=frame_.command == ACK_LONG_PRESS,
         version=frame_.version,
     )
 
@@ -970,14 +1004,14 @@ def parse_tap_config(frame_: Frame) -> Optional[TapConfigState]:
     return TapConfigState(left_code=p[1], right_code=p[2])
 
 
-def parse_long_press_func(frame_: Frame) -> Optional[int]:
-    """0x8250 / 0x8150 → [00][03][功能码]。"""
+def parse_touch_operation_button(frame_: Frame) -> Optional[int]:
+    """0x8250 / 0x8150 → [00][03][功能码]（触摸操作按钮映射）。"""
     if frame_.vendor != VIVO_VENDOR:
         return None
-    if frame_.command not in (ACK_LONG_PRESS_FUNC, REPORT_LONG_PRESS_FUNC):
+    if frame_.command not in (ACK_TOUCH_OPERATION_BUTTON, REPORT_TOUCH_OPERATION_BUTTON):
         return None
     p = frame_.payload
-    if len(p) < 3 or p[0] != 0 or p[1] != LONG_PRESS_SUBCMD:
+    if len(p) < 3 or p[0] != 0 or p[1] != TOUCH_OPERATION_SUBCMD:
         return None
     return p[2]
 

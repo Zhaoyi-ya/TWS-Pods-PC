@@ -245,21 +245,30 @@ class TestHandmadeVivoProtocol(unittest.TestCase):
 class TestMeasuredTws3e(unittest.TestCase):
     """实测层向量 —— vivo TWS 3e，2026-08-09 官方 App HCI 抓包验证。
 
-    与上面的移植层（0x30 族）并存：0x30 族在 TWS 3e 上无响应，实际有效的是 0x31 族。
+    命令语义已按官方 App APK 逆向（VIVO_COMMANDS.md）更正：0x0131 是长按/三击命令
+    （set_long_press/set_triple_press），曾误读为「噪声循环集合」；0x0150 是触摸操作按钮
+    （set_touch_operation_button），曾误标为「长按功能」。当前降噪模式切换请用 0x30 族。
     """
 
     # ---- 编码 ----
 
-    def test_noise_cycle_frames(self):
-        self.assertEqual(hx("FF 03 00 01 00 1B 02 31 05"), vp.query_noise_cycle())
+    def test_long_press_frames(self):
+        """0x0131 = set_long_press（APK logical 305），payload [type][左][右]。
+        注：曾误读为「噪声循环集合」命令；语义更正见 PROTOCOL.md。"""
+        self.assertEqual(hx("FF 03 00 01 00 1B 02 31 05"), vp.query_long_press())
         self.assertEqual(
             hx("FF 03 00 03 00 1B 01 31 05 0B 0B"),
-            vp.set_noise_cycle(vp.NOISE_ALL, vp.NOISE_ALL),
+            vp.set_long_press(vp.NOISE_ALL, vp.NOISE_ALL),
         )
         # 左耳排除通透(关闭+降噪)、右耳排除降噪(关闭+通透)
         self.assertEqual(
             hx("FF 03 00 03 00 1B 01 31 05 08 09"),
-            vp.set_noise_cycle(vp.NOISE_EXCLUDE_TRANS, vp.NOISE_EXCLUDE_ANC),
+            vp.set_long_press(vp.NOISE_EXCLUDE_TRANS, vp.NOISE_EXCLUDE_ANC),
+        )
+        # type=6 三击
+        self.assertEqual(
+            hx("FF 03 00 03 00 1B 01 31 06 0B 0B"),
+            vp.set_long_press(vp.NOISE_ALL, vp.NOISE_ALL, press_type=vp.TRIPLE_PRESS_SUBCMD),
         )
 
     def test_register_chain_is_v4_and_empty(self):
@@ -275,29 +284,29 @@ class TestMeasuredTws3e(unittest.TestCase):
             vp.query_wear_state(),
             vp.query_firmware(),
             vp.find_device(True),
-            vp.set_long_press_func(0x02),
+            vp.set_touch_operation_button(0x02),
         ):
             self.assertEqual(3, raw[1], "普通控制帧必须用 v3")
         self.assertEqual(hx("FF 03 00 01 00 1B 01 20 01"), vp.find_device(True))
-        self.assertEqual(hx("FF 03 00 02 00 1B 01 50 03 02"), vp.set_long_press_func(0x02))
+        self.assertEqual(hx("FF 03 00 02 00 1B 01 50 03 02"), vp.set_touch_operation_button(0x02))
         self.assertEqual(hx("FF 03 00 01 00 1B 01 18 05"), vp.set_audio_effect(0x05))
 
     # ---- 解码 ----
 
-    def test_noise_cycle_report(self):
+    def test_long_press_cycle_report(self):
         fr = Decoder().offer(hx("FF 03 00 04 00 1B 82 31 00 05 0B 0A")).pop()
-        state = vp.parse_noise_cycle(fr)
+        state = vp.parse_long_press_cycle(fr)
         self.assertEqual({"关闭", "通透", "降噪"}, set(state.left_modes))
         self.assertEqual({"通透", "降噪"}, set(state.right_modes))
         self.assertFalse(state.acknowledged)
         # 0x30 族解析器不该误吃 0x31 族的帧
         self.assertIsNone(parse_noise_state(fr))
 
-    def test_noise_cycle_byte_roundtrip(self):
+    def test_cycle_set_byte_roundtrip(self):
         for value in (vp.NOISE_ALL, vp.NOISE_EXCLUDE_OFF, vp.NOISE_EXCLUDE_TRANS,
                       vp.NOISE_EXCLUDE_ANC, vp.NOISE_NONE):
-            self.assertEqual(value, vp.noise_cycle_byte(vp.NOISE_CYCLE_TO_SET[value]))
-        self.assertEqual("无(禁用)", vp.noise_cycle_text(vp.NOISE_NONE))
+            self.assertEqual(value, vp.cycle_set_byte(vp.NOISE_CYCLE_TO_SET[value]))
+        self.assertEqual("无(禁用)", vp.cycle_set_text(vp.NOISE_NONE))
 
     def test_wear_state_bitfield_per_ear(self):
         """0x820D flags 每耳 2 位：右 0x01 在盒 / 0x02 佩戴，左 0x04 在盒 / 0x08 佩戴。
@@ -342,7 +351,7 @@ class TestMeasuredTws3e(unittest.TestCase):
         self.assertEqual("播放/暂停", cfg.right_action)
 
         lp = Decoder().offer(hx("FF 03 00 03 00 1B 82 50 00 03 02")).pop()
-        self.assertEqual("切换噪声控制", vp.LONG_PRESS_FUNC_CODES[vp.parse_long_press_func(lp)])
+        self.assertEqual("切换噪声控制", vp.TOUCH_OPERATION_FUNC_CODES[vp.parse_touch_operation_button(lp)])
 
         eq = Decoder().offer(hx("FF 03 00 02 00 1B 82 18 00 05")).pop()
         self.assertEqual("悠扬听书", vp.AUDIO_EFFECT_CODES[vp.parse_audio_effect(eq)])
