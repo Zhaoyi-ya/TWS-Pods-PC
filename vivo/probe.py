@@ -15,7 +15,6 @@
           --raw HEX       额外发送一帧原始 content（如 001B0207），可重复
           --gatt           GATT 裸帧模式（去掉 FF 头；用于 BLE 通道，需 BLE 传输层）
       -v, --verbose       打印原始收发字节
-      -s, --simulate      用内置模拟设备离线演示（无需硬件）
       -h, --help          显示帮助
 
 默认通道为 Windows RFCOMM（``WinSockRfcommTransport``，纯 ctypes，无第三方依赖）。
@@ -282,7 +281,6 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--raw", action="append", default=[], help="额外发送一帧原始 content（如 001B0207），可重复")
     p.add_argument("--gatt", action="store_true", help="GATT 裸帧模式（用于 BLE 通道）")
     p.add_argument("-v", "--verbose", action="store_true", help="打印原始收发字节")
-    p.add_argument("-s", "--simulate", action="store_true", help="用内置模拟设备离线演示")
     return p
 
 
@@ -295,24 +293,18 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     profile = _PROFILES[args.profile]
 
-    if args.simulate:
-        from transport import SimulatedTransport
-        # 模拟一台 TWS 3e 风格设备（profile 影响降噪族），便于离线演示
-        transport = SimulatedTransport(device_name="vivo TWS 3e", profile=profile)
-        print("[probe] 模拟模式：使用内置 SimulatedTransport，无硬件依赖。")
+    from transport import WinSockRfcommTransport, list_paired_devices
+    if args.name:
+        transport = WinSockRfcommTransport(address="00:00:00:00:00:00", device_name=args.name, profile=profile)
+        print(f"[probe] 将连接名称匹配 '{args.name}' 的设备（请在系统蓝牙中确认已配对）。")
     else:
-        from transport import WinSockRfcommTransport, list_paired_devices
-        if args.name:
-            transport = WinSockRfcommTransport(address="00:00:00:00:00:00", device_name=args.name, profile=profile)
-            print(f"[probe] 将连接名称匹配 '{args.name}' 的设备（请在系统蓝牙中确认已配对）。")
-        else:
-            devices = list_paired_devices(keywords=("vivo", "tws", "ear", " buds", "buds"))
-            if not devices:
-                print("[probe] 未枚举到已配对的 vivo 设备。请先配对耳机，或用 --name 指定。", file=sys.stderr)
-                return 2
-            name, mac = devices[0]
-            print(f"[probe] 自动选择已配对设备：{name} ({mac})")
-            transport = WinSockRfcommTransport(address=mac, device_name=name, profile=profile)
+        devices = list_paired_devices(keywords=("vivo", "tws", "ear", " buds", "buds"))
+        if not devices:
+            print("[probe] 未枚举到已配对的 vivo 设备。请先配对耳机，或用 --name 指定。", file=sys.stderr)
+            return 2
+        name, mac = devices[0]
+        print(f"[probe] 自动选择已配对设备：{name} ({mac})")
+        transport = WinSockRfcommTransport(address=mac, device_name=name, profile=profile)
 
     probe = Probe(
         transport=transport,

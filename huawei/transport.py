@@ -11,8 +11,6 @@ Huawei FreeBuds 的私有控制通道是 **Bluetooth Classic RFCOMM (SPP)**
   ``HKLM\\SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Devices``
   （每个子键名即 MAC 地址），免手动输入、免 winrt。
 
-- ``SimulatedTransport``：纯软件模拟 FreeBuds 3 设备，按真实协议帧/AT 行回包。
-  用于在无硬件 / Windows 上演示完整管线（默认通道）。
 - ``WinSockRfcommTransport``：Windows 真实 RFCOMM 客户端（ctypes + ws2_32）。
 - ``PyBluezRfcommTransport``：真实 RFCOMM 客户端，依赖 pybluez，**在 Linux /
   Raspberry Pi 等主机上可用**；Windows 上建议用上面的 WinSock 通道。
@@ -30,17 +28,7 @@ from abc import ABC, abstractmethod
 from typing import List, Optional, Tuple
 
 from huawei_models import select_profile
-from huawei_protocol import (
-    BATTERY_QUERY,
-    AncMode,
-    GestureAction,
-    HuaweiBatteryParser,
-    HUAWEI_SPP_UUID,
-    anc_level,
-    anc_off,
-    anc_on,
-    gesture_double_tap,
-)
+from huawei_protocol import HUAWEI_SPP_UUID
 
 
 # =====================================================================
@@ -67,70 +55,6 @@ class Transport(ABC):
     @property
     def connected(self) -> bool:
         return False
-
-
-class SimulatedTransport(Transport):
-    """模拟一台 HUAWEI FreeBuds 3 设备。
-
-    - 电量：收到 ``AT+HUAWEIBATTERY?`` 时回一行 ``+HUAWEIBATTERY: ...``（与真实 HFP AT 行一致）。
-    - 降噪 / 手势：私有帧为 fire-and-forget，模拟器不回包（与参考项目行为一致）。
-    """
-
-    def __init__(
-        self,
-        address: str = "AA:BB:CC:00:11:22",
-        device_name: Optional[str] = "HUAWEI FreeBuds 3",
-        profile=None,
-        battery: Tuple[int, int, int] = (83, 82, 95),
-        charging: Tuple[bool, bool, bool] = (False, False, False),
-    ) -> None:
-        self.address = address
-        self.device_name = device_name
-        self.profile = profile or select_profile(device_name)
-        self._battery = list(battery)
-        self._charging = list(charging)
-        self._connected = False
-        self._pending: List[bytes] = []
-
-    def connect(self) -> None:
-        self._connected = True
-
-    @property
-    def connected(self) -> bool:
-        return self._connected
-
-    def send(self, data: bytes) -> None:
-        self._pending = []
-        if data == BATTERY_QUERY:
-            self._pending.append(self._battery_line())
-
-    def _battery_line(self) -> bytes:
-        l, r, c = self._battery
-        flags = (
-            (1 if self._charging[0] else 0)
-            | (2 if self._charging[1] else 0)
-            | (4 if self._charging[2] else 0)
-        )
-        # +HUAWEIBATTERY: count, 2,L,3,cl, 4,R,5,cr, 6,C,7,cc
-        line = (
-            f"+HUAWEIBATTERY: 6,2,{l},3,{flags & 1},4,{r},5,{(flags >> 1) & 1},"
-            f"6,{c},7,{(flags >> 2) & 1}"
-        )
-        return (line + "\r\n").encode("utf-8")
-
-    def recv(self, timeout: Optional[float] = None) -> bytes:
-        if self._pending:
-            return self._pending.pop(0)
-        return b""
-
-    def close(self) -> None:
-        self._connected = False
-
-    # 演示用：随机微调电量，模拟“主动上报”效果
-    def tick(self) -> None:
-        for i in range(3):
-            v = self._battery[i] + (-1 if self._battery[i] > 20 else 1)
-            self._battery[i] = max(5, min(100, v))
 
 
 class PyBluezRfcommTransport(Transport):

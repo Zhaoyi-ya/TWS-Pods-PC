@@ -73,7 +73,7 @@ class EarbudSession:
     # ---- 控制编码（对应 Kotlin HuaweiL2capAncController / HuaweiGestureController）----
 
     def initial_read_commands(self) -> List[bytes]:
-        # 华为电量走 HFP AT；这里用 SPP 上的 AT 查询尽力获取（无响应时走模拟/手动）
+        # 华为电量走 HFP AT；这里用 SPP 上的 AT 查询尽力获取（无响应时电量显示未知）
         return [BATTERY_QUERY]
 
     def encode_refresh(self) -> List[bytes]:

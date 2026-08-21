@@ -11,7 +11,6 @@ vivo TWS 的私有控制通道是 **Bluetooth Classic RFCOMM (SPP)**
   ``HKLM\\SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Devices``
   （每个子键名即 MAC 地址），免手动输入、免 winrt。
 
-- ``SimulatedTransport``：纯软件模拟设备，离线即可演示完整管线（默认通道）。
 - ``WinSockRfcommTransport``：Windows 真实 RFCOMM 客户端（ctypes + ws2_32）。
 - ``PyBluezRfcommTransport``：真实 RFCOMM 客户端，依赖 pybluez，**在 Linux /
   Raspberry Pi 等主机上可用**；Windows 上建议用上面的 WinSock 通道。
@@ -28,23 +27,7 @@ import winreg
 from abc import ABC, abstractmethod
 from typing import List, Optional, Tuple
 
-from vivo_protocol import (
-    ACK_NOISE_MODE,
-    GAIA_VENDOR,
-    HANDSHAKE,
-    HANDSHAKE_RESPONSE,
-    NoiseMode,
-    Profile,
-    QUERY_BATTERY,
-    QUERY_NOISE_MODE,
-    REPORT_BATTERY,
-    REPORT_NOISE_MODE,
-    SET_NOISE_MODE,
-    VIVO_GAIA_UUID,
-    VIVO_VENDOR,
-    Decoder,
-    frame,
-)
+from vivo_protocol import Profile, VIVO_GAIA_UUID
 from vivo_models import select_profile
 
 
@@ -72,90 +55,6 @@ class Transport(ABC):
     @property
     def connected(self) -> bool:
         return False
-
-
-class SimulatedTransport(Transport):
-    """模拟一台 vivo TWS Air3 Pro 设备，按真实协议帧回包。
-
-    用于在无硬件 / Windows 上演示完整管线。状态在内存中维护，可被 set 命令改变。
-    """
-
-    def __init__(
-        self,
-        address: str = "AA:BB:CC:00:11:22",
-        device_name: Optional[str] = "vivo TWS Air3 Pro",
-        profile: Optional[Profile] = None,
-        battery: Tuple[int, int, int] = (83, 82, 95),
-        charging: Tuple[bool, bool, bool] = (False, False, False),
-        noise: NoiseMode = NoiseMode.ANC,
-    ) -> None:
-        self.address = address
-        self.device_name = device_name
-        self.profile = profile or select_profile(device_name)
-        self._battery = list(battery)
-        self._charging = list(charging)
-        self._noise = noise
-        self._connected = False
-        self._pending: List[bytes] = []
-
-    def connect(self) -> None:
-        self._connected = True
-
-    @property
-    def connected(self) -> bool:
-        return self._connected
-
-    def send(self, data: bytes) -> None:
-        self._pending = []
-        for fr in Decoder().offer(data):
-            resp = self._respond(fr)
-            if resp:
-                self._pending.append(resp)
-
-    def _respond(self, fr) -> bytes:
-        if fr.command == HANDSHAKE:
-            return frame(
-                version=3, vendor=GAIA_VENDOR, command=HANDSHAKE_RESPONSE,
-                payload=bytes([0, 3, 3, 1]),
-            )
-        if fr.command == QUERY_NOISE_MODE:
-            return frame(
-                version=self.profile.gaia_version, vendor=VIVO_VENDOR,
-                command=REPORT_NOISE_MODE, payload=bytes([0, self._noise, 4, 0]),
-            )
-        if fr.command == SET_NOISE_MODE:
-            m = NoiseMode(fr.payload[0]) if fr.payload else self._noise
-            self._noise = m
-            return frame(
-                version=self.profile.gaia_version, vendor=VIVO_VENDOR,
-                command=ACK_NOISE_MODE, payload=bytes([0, m, 4, 0]),
-            )
-        if fr.command == QUERY_BATTERY:
-            l, r, c = self._battery
-            flags = (
-                (1 if self._charging[0] else 0)
-                | (2 if self._charging[1] else 0)
-                | (4 if self._charging[2] else 0)
-            )
-            return frame(
-                version=4, vendor=VIVO_VENDOR, command=REPORT_BATTERY,
-                payload=bytes([0, l, r, c, flags]),
-            )
-        return b""
-
-    def recv(self, timeout: Optional[float] = None) -> bytes:
-        if self._pending:
-            return self._pending.pop(0)
-        return b""
-
-    def close(self) -> None:
-        self._connected = False
-
-    # 演示用：随机微调电量，模拟“主动上报”效果
-    def tick(self) -> None:
-        for i in range(3):
-            v = self._battery[i] + (-1 if self._battery[i] > 20 else 1)
-            self._battery[i] = max(5, min(100, v))
 
 
 class PyBluezRfcommTransport(Transport):

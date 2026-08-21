@@ -455,7 +455,6 @@ FxRayHughes 基于本仓库 `vivo/` 写了 macOS 菜单栏版 [vivopods-mac](htt
 真的有回包——协议是逆向来的，不同代际命令族不同，必须实测才能当真。
 
 ```
-python probe.py -s -t 4            # 模拟模式离线演示
 python probe.py -n "vivo TWS 3e"  # 连指定名称的已配对设备
 python probe.py -p tws3e --set-noise off --verbose   # 选 Profile + 实测降噪 + 打印原始帧
 python probe.py --raw 001B0207     # 额外发一帧原始 content

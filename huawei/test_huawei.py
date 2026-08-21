@@ -18,6 +18,7 @@ from huawei_models import (
 from huawei_protocol import (
     ANC_LEVEL_MAX,
     AncMode,
+    BATTERY_QUERY,
     GESTURE_LEFT,
     GestureAction,
     HuaweiBatteryParser,
@@ -28,6 +29,35 @@ from huawei_protocol import (
     gesture_double_tap,
 )
 from session import EarbudSession, Stage
+
+
+class _FakeFreeBuds:
+    """测试桩：内存中的假 FreeBuds，只应答电量查询（AT 指令走 SPP 文本行）。
+
+    降噪 / 手势帧在真机上为 fire-and-forget（无回包），这里同样不响应。
+    仅存在于测试文件内部，产品代码不含任何模拟设备逻辑。
+    """
+
+    def __init__(self, battery=(83, 82, 95), charging=(False, False, False)):
+        self._battery = battery
+        self._charging = charging
+
+    def connect(self) -> None:
+        pass
+
+    def send(self, data: bytes) -> None:
+        self._pending = []
+        if data == BATTERY_QUERY:
+            l, r, c = self._battery
+            lc, rc, cc = (1 if x else 0 for x in self._charging)
+            self._pending.append(
+                f"+HUAWEIBATTERY: 6,2,{l},3,{lc},4,{r},5,{rc},6,{c},7,{cc}\r\n".encode("ascii")
+            )
+
+    def recv(self, timeout=None) -> bytes:
+        if getattr(self, "_pending", None):
+            return self._pending.pop(0)
+        return b""
 
 
 def hx(text: str) -> bytes:
@@ -125,16 +155,11 @@ class TestModels(unittest.TestCase):
 
 
 class TestSessionPipeline(unittest.TestCase):
-    """端到端：用 SimulatedTransport 跑通 编码→发送→解码→状态。"""
+    """端到端：用测试桩假设备跑通 编码→发送→解码→状态。"""
 
-    def test_simulated_battery_roundtrip(self):
-        from transport import SimulatedTransport
-
+    def test_pipeline_battery_roundtrip(self):
         session = EarbudSession("AA:BB:CC:00:11:22", "HUAWEI FreeBuds 3")
-        transport = SimulatedTransport(
-            address=session.address, device_name=session.device_name,
-            profile=session.profile, battery=(83, 82, 95),
-        )
+        transport = _FakeFreeBuds(battery=(83, 82, 95))
         transport.connect()
         session.stage = Stage.CHANNEL
         for cmd in session.initial_read_commands():

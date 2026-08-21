@@ -5,7 +5,6 @@ HUAWEI Pods 看板（仅华为 FreeBuds）——Tkinter 实现
 + 顶部运行时卡片。
 
 连接能力：
-- 「连接模拟设备」：SimulatedTransport，离线即可演示完整管线（含电量模拟）。
 - 「真实连接（RFCOMM）」：WinSockRfcommTransport，纯 ctypes 调 ws2_32.dll（零依赖、免 winrt）。
 - 「列出已配对设备」：读注册表枚举已配对蓝牙，双击即用 Windows 原生 RFCOMM 连接。
 
@@ -26,7 +25,7 @@ from tkinter import ttk
 from typing import Dict, List, Optional, Tuple
 
 from session import EarbudSession, Stage, STAGE_LABELS
-from transport import SimulatedTransport, WinSockRfcommTransport, list_paired_devices
+from transport import WinSockRfcommTransport, list_paired_devices
 from huawei_models import is_family_name
 from huawei_protocol import (
     AncMode,
@@ -226,7 +225,7 @@ class HyperEarsApp:
 
         self._build_ui()
         self.set_status(
-            "就绪。「连接模拟设备」离线演示；「列出已配对设备」从系统读取已配对蓝牙地址（免手动输入），"
+            "就绪。「列出已配对设备」从系统读取已配对蓝牙地址（免手动输入），"
             "双击即可通过 Windows 原生 RFCOMM 真实连接（免 winrt）。"
         )
 
@@ -244,7 +243,7 @@ class HyperEarsApp:
     def _build_ui(self):
         top = ttk.Frame(self.root, style="TFrame")
         top.pack(fill="x", padx=10, pady=8)
-        self.runtime = tk.Label(top, text="传输：模拟通道（默认）", bg=PANEL, fg=FG, font=("Segoe UI", 10), padx=10, pady=6, anchor="w")
+        self.runtime = tk.Label(top, text="传输：Windows RFCOMM（ws2_32）", bg=PANEL, fg=FG, font=("Segoe UI", 10), padx=10, pady=6, anchor="w")
         self.runtime.pack(fill="x")
 
         bar = ttk.Frame(self.root, style="TFrame")
@@ -252,7 +251,6 @@ class HyperEarsApp:
         ttk.Button(bar, text="列出已配对设备", command=self.on_enumerate).pack(side="left", padx=(0, 6))
         self.huawei_only = tk.BooleanVar(value=True)
         ttk.Checkbutton(bar, text="仅华为/荣耀", variable=self.huawei_only).pack(side="left", padx=(0, 6))
-        ttk.Button(bar, text="连接模拟设备", command=self.on_connect_sim).pack(side="left", padx=(0, 6))
         ttk.Button(bar, text="断开全部", command=self.on_disconnect_all).pack(side="left")
 
         self.listbox = tk.Listbox(self.root, bg=PANEL, fg=FG, height=5, font=("Segoe UI", 9))
@@ -283,16 +281,6 @@ class HyperEarsApp:
         card.pack(fill="x", pady=(0, 8))
         self.sessions[session.address] = (session, transport, kind)
         self._refresh_runtime()
-
-    def on_connect_sim(self):
-        addr, name = "AA:BB:CC:00:11:22", "HUAWEI FreeBuds 3"
-        session = EarbudSession(addr, name)
-        transport = SimulatedTransport(address=addr, device_name=name, profile=session.profile)
-        transport.connect()
-        session.stage = Stage.CHANNEL
-        self._run_initial(session, transport)
-        self._register(session, transport, "模拟通道")
-        self.set_status("已连接模拟设备（HUAWEI FreeBuds 3）。可切降噪/档位/手势，或「刷新」重新查询电量。")
 
     def _connect_real_bg(self, addr: str, name: Optional[str]):
         self.set_status(f"正在通过 Windows 原生 RFCOMM 连接 {addr} …")
@@ -427,7 +415,7 @@ class HyperEarsApp:
                    if self.huawei_only.get() else "（先在 Windows 设置里配对耳机）")
             )
             self.listbox.insert(tk.END, hint)
-            self.set_status("枚举完成：未找到已配对的蓝牙设备。仍可用「连接模拟设备」。")
+            self.set_status("枚举完成：未找到已配对的蓝牙设备。请先在 Windows 设置里配对耳机。")
             return
         for name, mac in found:
             self.listbox.insert(tk.END, f"{name}  ·  {mac}")
@@ -437,9 +425,7 @@ class HyperEarsApp:
         self.set_status(msg)
 
     def _refresh_runtime(self):
-        n = len(self.sessions)
-        real = sum(1 for _, _, k in self.sessions.values() if k != "模拟通道")
-        self.runtime.configure(text=f"活动会话：{n}（真实连接：{real}）")
+        self.runtime.configure(text=f"活动会话：{len(self.sessions)}")
 
 
 def main():

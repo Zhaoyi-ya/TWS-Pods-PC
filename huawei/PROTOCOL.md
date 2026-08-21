@@ -38,8 +38,7 @@
 
 ⚠️ 华为 FreeBuds 的**电量**走 **HFP AT 通道**（`+HUAWEIBATTERY=`），
 不是上面的 SPP 私有帧。本移植在 SPP 通道上以 `AT+HUAWEIBATTERY?\r\n` 尽力查询
-（Windows 上可能无响应，看板显示「电量未知」属预期），并在 SimulatedTransport
-中模拟电量用于离线演示。
+（Windows 上可能无响应，看板显示「电量未知」属预期）。
 
 `+HUAWEIBATTERY=` 载荷格式：第一个数字为「对数 count」，其后是 count 对 (key, value)：
 

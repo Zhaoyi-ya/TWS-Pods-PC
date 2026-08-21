@@ -20,14 +20,19 @@ from vivo_protocol import (
     Decoder,
     FAMILY_DEFAULT_V4,
     GAIA_VENDOR,
+    HANDSHAKE,
+    HANDSHAKE_RESPONSE,
     HOST_TIME_RESPONSE,
     NoiseMode,
     NoiseState,
     PEER_TIME_REQUEST,
+    QUERY_BATTERY,
     QUERY_MULTI_CONNECT,
+    QUERY_NOISE_MODE,
     REPORT_BATTERY,
     REPORT_MULTI_CONNECT,
     REPORT_NOISE_MODE,
+    SET_NOISE_MODE,
     TWS_3E_V3,
     VIVO_VENDOR,
     frame,
@@ -145,18 +150,75 @@ class TestDecoder(unittest.TestCase):
         self.assertIsNone(parse_battery_state(unrelated))
 
 
-class TestSessionPipeline(unittest.TestCase):
-    """端到端：用 SimulatedTransport 跑通 编码→发送→解码→状态。"""
+class _FakeVivoBuds:
+    """测试专用假耳机（不进产品代码）：按 vivo GAIA 协议回包。
 
-    def test_simulated_roundtrip(self):
+    状态在内存中维护，可被 set 命令改变。"""
+
+    def __init__(self, profile, battery=(83, 82, 95), noise=NoiseMode.ANC):
+        self.profile = profile
+        self._battery = list(battery)
+        self._noise = noise
+        self._pending = []
+
+    def connect(self):
+        pass
+
+    @property
+    def connected(self):
+        return True
+
+    def send(self, data: bytes) -> None:
+        self._pending = []
+        for fr in Decoder().offer(data):
+            resp = self._respond(fr)
+            if resp:
+                self._pending.append(resp)
+
+    def _respond(self, fr) -> bytes:
+        if fr.command == HANDSHAKE:
+            return frame(
+                version=3, vendor=GAIA_VENDOR, command=HANDSHAKE_RESPONSE,
+                payload=bytes([0, 3, 3, 1]),
+            )
+        if fr.command == QUERY_NOISE_MODE:
+            return frame(
+                version=self.profile.gaia_version, vendor=VIVO_VENDOR,
+                command=REPORT_NOISE_MODE, payload=bytes([0, self._noise, 4, 0]),
+            )
+        if fr.command == SET_NOISE_MODE:
+            m = NoiseMode(fr.payload[0]) if fr.payload else self._noise
+            self._noise = m
+            return frame(
+                version=self.profile.gaia_version, vendor=VIVO_VENDOR,
+                command=ACK_NOISE_MODE, payload=bytes([0, m, 4, 0]),
+            )
+        if fr.command == QUERY_BATTERY:
+            l, r, c = self._battery
+            return frame(
+                version=4, vendor=VIVO_VENDOR, command=REPORT_BATTERY,
+                payload=bytes([0, l, r, c, 0]),
+            )
+        return b""
+
+    def recv(self, timeout=None) -> bytes:
+        if self._pending:
+            return self._pending.pop(0)
+        return b""
+
+    def close(self):
+        pass
+
+
+class TestSessionPipeline(unittest.TestCase):
+    """端到端：用测试桩假耳机跑通 编码→发送→解码→状态。"""
+
+    def test_pipeline_roundtrip(self):
         from session import EarbudSession
-        from transport import SimulatedTransport
 
         session = EarbudSession("AA:BB:CC:00:11:22", "vivo TWS Air3 Pro")
-        transport = SimulatedTransport(
-            address=session.address, device_name=session.device_name,
-            profile=session.profile, battery=(83, 82, 95), noise=NoiseMode.ANC,
-        )
+        transport = _FakeVivoBuds(profile=session.profile, battery=(83, 82, 95),
+                                  noise=NoiseMode.ANC)
         transport.connect()
         session.stage = 1  # CHANNEL
         for cmd in session.initial_read_commands():

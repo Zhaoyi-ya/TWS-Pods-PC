@@ -11,7 +11,6 @@ Moondrop 的私有控制通道是 **Bluetooth Classic RFCOMM (SPP)**
   ``HKLM\\SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Devices``
   （子键名即 MAC 地址），免手动输入、免 winrt。
 
-- ``SimulatedTransport``：纯软件模拟设备，按 MOONDROP-Protocol.txt 的 GAIA 帧回包。
 - ``WinSockRfcommTransport``：Windows 真实 RFCOMM 客户端（ctypes + ws2_32）。
 """
 
@@ -26,24 +25,7 @@ import winreg
 from abc import ABC, abstractmethod
 from typing import List, Optional, Tuple
 
-from moondrop_protocol import (
-    MOONDROP_SPP_UUID,
-    MOONDROP_VENDOR,
-    GAIA_VENDOR,
-    HANDSHAKE,
-    HANDSHAKE_RESPONSE,
-    QUERY_NOISE_MODE,
-    REPORT_NOISE_MODE,
-    SET_NOISE_MODE,
-    QUERY_BATTERY,
-    REPORT_BATTERY,
-    MoondropNoiseMode,
-    Decoder,
-    frame,
-    query_byte,
-    from_set_byte,
-)
-from moondrop_models import is_family_name
+from moondrop_protocol import MOONDROP_SPP_UUID
 
 
 # =====================================================================
@@ -70,87 +52,6 @@ class Transport(ABC):
     @property
     def connected(self) -> bool:
         return False
-
-
-class SimulatedTransport(Transport):
-    """模拟一台 Moondrop TWS 设备，按真实协议帧回包（MOONDROP-Protocol.txt）。
-
-    用于在无硬件 / Windows 上演示完整管线。状态在内存中维护，可被 set 命令改变。
-    set 命令在真机上 **无 ACK**（fire-and-forget），这里同样不回包，仅更新内部状态；
-    后续 query 会反映新状态（GUI 侧也会乐观更新）。
-    """
-
-    def __init__(
-        self,
-        address: str = "AA:BB:CC:00:11:22",
-        device_name: Optional[str] = "Moondrop Space Travel",
-        battery: Tuple[int, int] = (60, 58),
-        noise: MoondropNoiseMode = MoondropNoiseMode.ANC,
-    ) -> None:
-        self.address = address
-        self.device_name = device_name
-        self._battery = list(battery)
-        self._noise = noise
-        self._connected = False
-        self._pending: List[bytes] = []
-
-    def connect(self) -> None:
-        self._connected = True
-
-    @property
-    def connected(self) -> bool:
-        return self._connected
-
-    def send(self, data: bytes) -> None:
-        self._pending = []
-        for fr in Decoder().offer(data):
-            resp = self._respond(fr)
-            if resp:
-                self._pending.append(resp)
-
-    def _respond(self, fr) -> bytes:
-        if fr.command == HANDSHAKE:
-            # 文档握手回包：ff 04 00 04 00 0a 83 00 00 04 03 01
-            return frame(
-                version=4, vendor=GAIA_VENDOR, command=HANDSHAKE_RESPONSE,
-                payload=bytes([0, 4, 3, 1]),
-            )
-        if fr.command == QUERY_NOISE_MODE:
-            # 文档查询回包：ff 04 00 04 00 1d 11 03 [qb] 01 00 00
-            qb = query_byte(self._noise)
-            return frame(
-                version=4, vendor=MOONDROP_VENDOR, command=REPORT_NOISE_MODE,
-                payload=bytes([qb, 0x01, 0x00, 0x00]),
-            )
-        if fr.command == SET_NOISE_MODE:
-            # 真机无 ACK：仅更新内部状态（乐观更新由 session 负责）
-            if fr.payload:
-                m = from_set_byte(fr.payload[0])
-                if m is not None:
-                    self._noise = m
-            return b""
-        if fr.command == QUERY_BATTERY:
-            # 文档电量回包：ff 04 00 04 00 1d 1b 01 01 LL 02 RR
-            l, r = self._battery
-            return frame(
-                version=4, vendor=MOONDROP_VENDOR, command=REPORT_BATTERY,
-                payload=bytes([0x01, l & 0xFF, 0x02, r & 0xFF]),
-            )
-        return b""
-
-    def recv(self, timeout: Optional[float] = None) -> bytes:
-        if self._pending:
-            return self._pending.pop(0)
-        return b""
-
-    def close(self) -> None:
-        self._connected = False
-
-    # 演示用：随机微调电量，模拟“主动上报”效果
-    def tick(self) -> None:
-        for i in range(2):
-            v = self._battery[i] + (-1 if self._battery[i] > 20 else 1)
-            self._battery[i] = max(5, min(100, v))
 
 
 class PyBluezRfcommTransport(Transport):

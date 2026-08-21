@@ -27,7 +27,7 @@ WinSockRfcommTransport 的 port=0 + serviceClassId 隐式 SDP 等价）。
 
 ⚠️ 电量说明：华为 FreeBuds 的**电量**走 **HFP AT 通道**（+HUAWEIBATTERY=），
 不是上面的 SPP 私有帧。本移植在 SPP 通道上以 ``AT+HUAWEIBATTERY?`` 尽力查询
-（Windows 上可能无响应），并在 SimulatedTransport 中模拟电量用于离线演示。
+（Windows 上可能无响应）。
 """
 
 from __future__ import annotations

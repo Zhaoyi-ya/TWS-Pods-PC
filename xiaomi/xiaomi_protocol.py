@@ -1,18 +1,23 @@
 # -*- coding: utf-8 -*-
 """
-小米（Xiaomi / Redmi）TWS 私有控制通道 —— BLE 认证算法复刻（仅小米）
+小米（Xiaomi / Redmi）TWS 私有控制通道 —— MMA 协议 + BLE 认证算法复刻（仅小米）
 
-源：libxm_bluetooth.so (arm64) 逆向，核心函数 ``function_E21`` = JNI
+认证算法源：libxm_bluetooth.so (arm64) 逆向，核心函数 ``function_E21`` = JNI
 ``getEncryptedAuthCheckData``。调用层（挑战-应答流程、0x01 前缀帧格式）来自
 第三方开源客户端 MiBudsClient / LineageOS 移植版的 Kotlin 源码整理，
 **非小米官方 App**（详见 PROTOCOL.md「来源与可信度」）。
 
-与其他三个品牌不同：小米的私有通道是 **BLE GATT**（非经典蓝牙 RFCOMM/SPP），
-且连接后必须先通过一次**挑战-应答认证**才能进入控制通道::
+传输通道是**经典蓝牙 RFCOMM (SPP)**（UUID ``0000FD2D-…`` / ``00001101-…-008584D01810``，
+Redmi Buds 6 Play 上亦可用固定通道 6 直连——MiBudsClient 实测），**不是 BLE GATT**。
+连接后必须先通过一次**挑战-应答认证**（MMA opcode 0x50/0x51）才能进入控制通道::
 
-    手机  -> 耳机:  0x01 ‖ random(16B)          # 挑战
-    耳机  -> 手机:  0x01 ‖ realCode(16B)        # 应答
+    手机  -> 耳机:  MMA(0x50, 0x01 ‖ random(16B))    # 挑战
+    耳机  -> 手机:  MMA 响应，data = 0x01 ‖ realCode(16B)
+    手机  -> 耳机:  MMA(0x51, 01 00)                  # 认证完成通知
     realCode = get_encrypted_auth_check_data(random)
+
+认证通过后即可用 MMA 的 GET_DEVICE_INFO（电量）与 GET/SET_DEVICE_CONFIG
+（降噪 / 均衡器 / 手势等）控制耳机（见下方常量与构造函数）。
 
 第三方客户端从未调用 ``setLinkKey``，因此算法 CTX 恒等于 .so 内置的默认
 linkKey 常量（无密钥协商）。本文件把它原样复刻为纯 Python。
@@ -120,6 +125,323 @@ def verify_auth_response(random16: bytes, response: bytes) -> bool:
     if op != AUTH_OP_RESPONSE:
         return False
     return payload == get_encrypted_auth_check_data(random16)
+
+
+# =====================================================================
+# MMA 包协议（认证 + 控制命令的统一封装）
+#
+# 来源：LineageOS XiaomiTWS 移植版 mma/MMADevice.kt + EarbudsConstants.kt；
+# 与 MiBudsClient（Redmi Buds 6 Play 实测）的硬编码帧交叉印证。
+# 认证挑战-应答并不是 BLE GATT 上的裸写，而是跑在 MMA 通道里的包；
+# 该通道为经典蓝牙 RFCOMM（SPP UUID 0000FD2D-… / 00001101-…-008584d01810，
+# Redmi Buds 6 Play 上亦可用固定通道 6 直连，见 PROTOCOL.md）。
+#
+# 帧格式（与 MMADevice.sendPacket 逐字节对齐）：
+#     FE DC BA [type|ver] [opCode] [lenHi lenLo] [SN] [data...] EF
+# - type|ver：Request=0x80 | needReply=0x40 | 版本低 4 位
+#   （LineageOS 写 0xC0，MiBudsClient 实测帧为 0xC4 → 版本 4，本实现默认 4）
+# - len 为大端 16 位 = data + 1（Request 含 SN）/ data + 2（Response 含 status+SN）
+# - Response：FE DC BA 00 [opCode] [len] [status] [SN] [data...] EF，status 0=OK
+# =====================================================================
+
+MMA_HEADER = bytes([0xFE, 0xDC, 0xBA])
+MMA_FOOTER = bytes([0xEF])
+MMA_TYPE_REQUEST = 0x80
+MMA_TYPE_RESPONSE = 0x00
+MMA_FLAG_NEED_REPLY = 0x40
+MMA_DEFAULT_VERSION = 0x04          # MiBudsClient 实测帧 0xC4 的低 4 位
+
+# 操作码（EarbudsConstants.kt）
+OP_GET_DEVICE_INFO = 0x02           # 查设备信息（位掩码）
+OP_SET_DEVICE_INFO = 0x08
+OP_NOTIFY_DEVICE_INFO = 0x0E
+OP_SET_DEVICE_CONFIG = 0xF2         # 设置配置项
+OP_GET_DEVICE_CONFIG = 0xF3         # 查询配置项
+OP_NOTIFY_DEVICE_CONFIG = 0xF4
+OP_SEND_AUTH = 0x50                 # 手机 -> 耳机：认证挑战
+OP_NOTIFY_AUTH = 0x51               # 认证完成通知
+
+MMA_STATUS_OK = 0x00
+
+# GET_DEVICE_INFO 的位掩码（bit 序号，请求 data = 00 00 00 (1<<mask)）
+MASK_VERSION = 1
+MASK_VID_PID = 3
+MASK_UBOOT_VERSION = 6
+MASK_BATTERY = 7
+
+# 配置项 ID（configId，大端 2 字节）
+CONFIG_BUTTON_MODE = 0x0002
+CONFIG_MULTI_CONNECT = 0x0004
+CONFIG_EQUALIZER_MODE = 0x0007
+CONFIG_FIND_EARBUDS = 0x0009
+CONFIG_NOISE_CANCELLATION_LIST = 0x000A
+CONFIG_NOISE_CANCELLATION_MODE = 0x000B
+CONFIG_EARBUDS_IN_EAR_MODE = 0x000C
+CONFIG_SN = 0x0027
+
+# 降噪模式（CONFIG_NOISE_CANCELLATION_MODE 的 value[0]）
+NOISE_MODE_OFF = 0x00
+NOISE_MODE_ON = 0x01
+NOISE_MODE_TRANSPARENCY = 0x02
+
+NOISE_MODE_NAMES = {
+    NOISE_MODE_OFF: "关",
+    NOISE_MODE_ON: "降噪",
+    NOISE_MODE_TRANSPARENCY: "通透",
+}
+
+# 连接入口（经典蓝牙 RFCOMM / SPP）
+XIAOMI_FAST_CONNECT_UUID = "0000FD2D-0000-1000-8000-00805F9B34FB"
+XIAOMI_XIAOAI_UUID = "00001101-0000-1000-8000-008584D01810"
+XIAOMI_SPP_UUIDS = (XIAOMI_FAST_CONNECT_UUID, XIAOMI_XIAOAI_UUID)
+XIAOMI_RFCOMM_CHANNEL = 6          # Redmi Buds 6 Play 实测（MiBudsClient）
+
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class MmaPacket:
+    """一个 MMA 包（编解码的最小单位）。"""
+
+    is_request: bool
+    opcode: int
+    sn: int
+    data: bytes
+    need_reply: bool = True
+    status: Optional[int] = None     # 仅 Response
+    version: int = MMA_DEFAULT_VERSION
+
+    @property
+    def ok(self) -> bool:
+        return self.status == MMA_STATUS_OK
+
+
+def build_mma_request(
+    opcode: int,
+    data: bytes,
+    sn: int,
+    need_reply: bool = True,
+    version: int = MMA_DEFAULT_VERSION,
+) -> bytes:
+    """构造 Request 帧：FE DC BA (0x80|0x40|ver) opCode len(2B BE) SN data EF。"""
+    if len(data) > 0xFFFF - 1:
+        raise ValueError("MMA payload too large")
+    type_byte = (MMA_TYPE_REQUEST | (MMA_FLAG_NEED_REPLY if need_reply else 0)
+                 | (version & 0x0F))
+    length = len(data) + 1                       # data + SN
+    return (MMA_HEADER
+            + bytes([type_byte, opcode & 0xFF,
+                     (length >> 8) & 0xFF, length & 0xFF,
+                     sn & 0xFF])
+            + bytes(data)
+            + MMA_FOOTER)
+
+
+def build_mma_response(
+    opcode: int,
+    sn: int,
+    status: int = MMA_STATUS_OK,
+    data: bytes = b"",
+    version: int = MMA_DEFAULT_VERSION,
+) -> bytes:
+    """构造 Response 帧：FE DC BA (ver) opCode len(2B BE) status SN data EF。"""
+    length = len(data) + 2                        # data + status + SN
+    return (MMA_HEADER
+            + bytes([version & 0x0F, opcode & 0xFF,
+                     (length >> 8) & 0xFF, length & 0xFF,
+                     status & 0xFF, sn & 0xFF])
+            + bytes(data)
+            + MMA_FOOTER)
+
+
+class MmaDecoder:
+    """MMA 流式解码器：去前导噪声 / 拆包 / 粘包（与 MMADevice.getPacket 对齐）。"""
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+
+    def offer(self, chunk: bytes) -> List[MmaPacket]:
+        self._buf.extend(chunk)
+        packets: List[MmaPacket] = []
+        while True:
+            # 1) 找帧头 FE DC BA
+            idx = self._buf.find(MMA_HEADER)
+            if idx < 0:
+                # 留 2 字节防止帧头被截断
+                del self._buf[:max(0, len(self._buf) - 2)]
+                return packets
+            del self._buf[:idx]
+            # 2) 头(3) + type(1) + opcode(1) + len(2)
+            if len(self._buf) < 7:
+                return packets
+            type_byte = self._buf[3]
+            opcode = self._buf[4]
+            param_len = (self._buf[5] << 8) | self._buf[6]
+            total = 3 + 1 + 1 + 2 + param_len + 1   # + footer
+            if len(self._buf) < total:
+                return packets
+            body = bytes(self._buf[7:7 + param_len])
+            footer = self._buf[7 + param_len]
+            del self._buf[:total]
+            if footer != MMA_FOOTER[0]:
+                continue                            # 校验失败，丢弃该帧
+            is_request = (type_byte & 0x80) != 0
+            version = type_byte & 0x0F
+            if is_request:
+                if param_len < 1:
+                    continue
+                packets.append(MmaPacket(
+                    is_request=True, opcode=opcode, sn=body[0],
+                    data=body[1:], need_reply=(type_byte & 0x40) != 0,
+                    version=version))
+            else:
+                if param_len < 2:
+                    continue
+                packets.append(MmaPacket(
+                    is_request=False, opcode=opcode, sn=body[1],
+                    data=body[2:], status=body[0], version=version))
+
+
+# ---------------------------------------------------------------------
+# 认证（MMA 封装；与 AuthRequest.kt 逐字节对齐）
+# ---------------------------------------------------------------------
+
+def build_auth_challenge_packet(random16: bytes, sn: int) -> bytes:
+    """手机侧：MMA 认证挑战包（opcode 0x50，data = 01‖random(16B)）。"""
+    if len(random16) != AUTH_PAYLOAD_LEN:
+        raise ValueError("challenge must be 16 bytes")
+    return build_mma_request(OP_SEND_AUTH, bytes([0x01]) + bytes(random16), sn)
+
+
+def build_auth_status_packet(sn: int) -> bytes:
+    """手机侧：认证完成通知（opcode 0x51，data = 01 00）。"""
+    return build_mma_request(OP_NOTIFY_AUTH, bytes([0x01, 0x00]), sn)
+
+
+def expected_auth_response_data(random16: bytes) -> bytes:
+    """耳机应答包的 data：``01 ‖ realCode``。"""
+    return bytes([AUTH_OP_RESPONSE]) + get_encrypted_auth_check_data(random16)
+
+
+def verify_auth_response_packet(random16: bytes, packet: MmaPacket) -> bool:
+    """校验耳机对 0x50 的回包：status OK 且 data == 01‖realCode。"""
+    if packet.is_request or packet.opcode != OP_SEND_AUTH:
+        return False
+    if not packet.ok:
+        return False
+    return packet.data == expected_auth_response_data(random16)
+
+
+def calc_auth_request_response_data(packet: MmaPacket) -> bytes:
+    """耳机侧：对收到的挑战**请求包**计算应答 data（AuthRequest.calcAuthRequestResponseData）。"""
+    if not packet.is_request or packet.opcode != OP_SEND_AUTH:
+        return b""
+    if len(packet.data) != 1 + AUTH_PAYLOAD_LEN or packet.data[0] != 0x01:
+        return b""
+    return bytes([0x01]) + get_encrypted_auth_check_data(packet.data[1:])
+
+
+# ---------------------------------------------------------------------
+# 电量（GET_DEVICE_INFO，mask=MASK_BATTERY）
+# ---------------------------------------------------------------------
+
+def build_battery_query_packet(sn: int) -> bytes:
+    """电量查询包（opcode 0x02，data = 00 00 00 80 即 bit7=battery）。"""
+    data = bytes([0x00, 0x00, 0x00, 1 << MASK_BATTERY])
+    return build_mma_request(OP_GET_DEVICE_INFO, data, sn)
+
+
+@dataclass
+class BatteryReading:
+    """单节电量：bit7=充电中，低 7 位=百分比（1..100 有效）。"""
+
+    percent: Optional[int]
+    charging: bool
+
+    @classmethod
+    def from_byte(cls, b: int) -> "BatteryReading":
+        percent = b & 0x7F
+        charging = (b & 0x80) != 0
+        if 1 <= percent <= 100:
+            return cls(percent=percent, charging=charging)
+        return cls(percent=None, charging=charging)
+
+
+@dataclass
+class BatteryInfo:
+    left: Optional[BatteryReading] = None
+    right: Optional[BatteryReading] = None
+    case: Optional[BatteryReading] = None
+
+
+def parse_battery_info_data(data: bytes) -> Optional[BatteryInfo]:
+    """解析电量回包 data：``[len][mask=7][LL RR CC]``（DeviceInfoRequestBuilder）。"""
+    if len(data) < 5:
+        return None
+    length, mask = data[0], data[1]
+    content = data[2:]
+    if mask != MASK_BATTERY or length != len(data) - 1 or len(content) != 3:
+        return None
+    return BatteryInfo(
+        left=BatteryReading.from_byte(content[0]),
+        right=BatteryReading.from_byte(content[1]),
+        case=BatteryReading.from_byte(content[2]),
+    )
+
+
+# ---------------------------------------------------------------------
+# 配置项（GET / SET_DEVICE_CONFIG）
+# ---------------------------------------------------------------------
+
+def build_get_config_packet(config_id: int, sn: int) -> bytes:
+    """查询配置项（opcode 0xF3，data = configId 大端 2 字节）。"""
+    return build_mma_request(
+        OP_GET_DEVICE_CONFIG,
+        bytes([(config_id >> 8) & 0xFF, config_id & 0xFF]),
+        sn,
+    )
+
+
+def build_set_config_packet(config_id: int, value: bytes, sn: int) -> bytes:
+    """设置配置项（opcode 0xF2，data = [len][configId 2B][value...]）。"""
+    data = bytes([len(value) + 2,
+                  (config_id >> 8) & 0xFF, config_id & 0xFF]) + bytes(value)
+    return build_mma_request(OP_SET_DEVICE_CONFIG, data, sn)
+
+
+def parse_config_response_data(data: bytes) -> Optional[Tuple[int, bytes]]:
+    """解析配置回包 data：``[len][configId(2B)][value...]``。"""
+    if len(data) < 3:
+        return None
+    length = data[0]
+    config_id = (data[1] << 8) | data[2]
+    value = data[3:]
+    if length != len(data) - 1:
+        return None
+    return config_id, value
+
+
+def build_noise_mode_query_packet(sn: int) -> bytes:
+    return build_get_config_packet(CONFIG_NOISE_CANCELLATION_MODE, sn)
+
+
+def build_noise_mode_set_packet(mode: int, sn: int) -> bytes:
+    """设置降噪模式（configId 0x000B，value = [mode, 0x00]）。"""
+    if mode not in (NOISE_MODE_OFF, NOISE_MODE_ON, NOISE_MODE_TRANSPARENCY):
+        raise ValueError("unknown noise mode")
+    return build_set_config_packet(
+        CONFIG_NOISE_CANCELLATION_MODE, bytes([mode, 0x00]), sn)
+
+
+def parse_noise_mode_value(value: bytes) -> Optional[int]:
+    """从配置回包 value（[mode, 0x00]）取降噪模式；不支持（FF）返回 None。"""
+    if len(value) == 1 and value[0] == 0xFF:
+        return None
+    if len(value) < 1:
+        return None
+    mode = value[0]
+    return mode if mode in NOISE_MODE_NAMES else None
 
 
 # =====================================================================

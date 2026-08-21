@@ -3,7 +3,7 @@ Moondrop（水月雨）移植的单元测试 —— 纯标准库 unittest。
 
 运行：``python test_moondrop.py``
 覆盖：编解码常量、握手/查询/设置/电量字节（与 MOONDROP-Protocol.txt 逐字节对齐）、
-三态解析、models 家族识别、SimulatedTransport 往返、session 状态机与乐观更新。
+三态解析、models 家族识别、测试桩假设备往返、session 状态机与乐观更新。
 """
 
 from __future__ import annotations
@@ -39,8 +39,67 @@ from moondrop_protocol import (
 )
 import moondrop_models as models
 from moondrop_models import is_family_name, find_model, canonical_for
-from transport import SimulatedTransport, WinSockRfcommTransport, list_paired_devices
+from transport import WinSockRfcommTransport, list_paired_devices
 from session import EarbudSession, Stage
+
+
+class _FakeMoondrop:
+    """测试桩：内存中的假 Moondrop 耳机，按 MOONDROP-Protocol.txt 的 GAIA 帧回包。
+
+    仅存在于测试文件内部，产品代码不含任何模拟设备逻辑。
+    set 命令真机无 ACK（fire-and-forget），这里同样不回包，仅更新内部状态；
+    后续 query 会反映新状态。
+    """
+
+    def __init__(self, battery=(60, 58), noise=MoondropNoiseMode.ANC):
+        self._battery = list(battery)
+        self._noise = noise
+        self._pending = []
+
+    def connect(self) -> None:
+        pass
+
+    def send(self, data: bytes) -> None:
+        self._pending = []
+        for fr in Decoder().offer(data):
+            resp = self._respond(fr)
+            if resp:
+                self._pending.append(resp)
+
+    def _respond(self, fr) -> bytes:
+        if fr.command == HANDSHAKE:
+            # 文档握手回包：ff 04 00 04 00 0a 83 00 00 04 03 01
+            return frame(
+                version=4, vendor=GAIA_VENDOR, command=HANDSHAKE_RESPONSE,
+                payload=bytes([0, 4, 3, 1]),
+            )
+        if fr.command == QUERY_NOISE_MODE:
+            # 文档查询回包：ff 04 00 04 00 1d 11 03 [qb] 01 00 00
+            qb = query_byte(self._noise)
+            return frame(
+                version=4, vendor=MOONDROP_VENDOR, command=REPORT_NOISE_MODE,
+                payload=bytes([qb, 0x01, 0x00, 0x00]),
+            )
+        if fr.command == SET_NOISE_MODE:
+            # 真机无 ACK：仅更新内部状态（乐观更新由 session 负责）
+            if fr.payload:
+                m = from_set_byte(fr.payload[0])
+                if m is not None:
+                    self._noise = m
+            return b""
+        if fr.command == QUERY_BATTERY:
+            # 文档电量回包：ff 04 00 04 00 1d 1b 01 01 LL 02 RR
+            l, r = self._battery
+            return frame(
+                version=4, vendor=MOONDROP_VENDOR, command=REPORT_BATTERY,
+                payload=bytes([0x01, l & 0xFF, 0x02, r & 0xFF]),
+            )
+        return b""
+
+    def recv(self, timeout=None) -> bytes:
+        if self._pending:
+            return self._pending.pop(0)
+        return b""
 
 
 def hx(data: bytes) -> str:
@@ -160,11 +219,11 @@ class TestModels(unittest.TestCase):
         self.assertEqual(canonical_for("aa:bb:cc:00:11:22", None), "未知蓝牙设备")
 
 
-class TestSimulatedTransport(unittest.TestCase):
+class TestFakeMoondrop(unittest.TestCase):
     def _session_and_transport(self):
         addr, name = "AA:BB:CC:00:11:22", "Moondrop Space Travel"
         session = EarbudSession(addr, name)
-        t = SimulatedTransport(address=addr, device_name=name)
+        t = _FakeMoondrop()
         t.connect()
         return session, t
 
